@@ -1,299 +1,171 @@
-import os, time, warnings
-warnings.filterwarnings("ignore")
-
 import numpy as np
 import pandas as pd
+import tensorflow as tf
 import matplotlib.pyplot as plt
 import seaborn as sns
+import time, random
 
-import tensorflow as tf
-import tensorflow_addons as tfa
-from tensorflow import keras
-from tensorflow.keras import layers
-
+from sklearn.preprocessing import LabelEncoder, StandardScaler
 from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import (accuracy_score, roc_auc_score,
-                             average_precision_score,
-                             classification_report, confusion_matrix)
-from sklearn.neighbors import KNeighborsClassifier
-from sklearn.tree import DecisionTreeClassifier
+from sklearn.utils.class_weight import compute_class_weight
+from sklearn.metrics import (
+    classification_report, confusion_matrix,
+    accuracy_score, precision_score, recall_score,
+    roc_auc_score
+)
 
 
 SEED = 42
 np.random.seed(SEED)
+random.seed(SEED)
 tf.random.set_seed(SEED)
 
-print("TF version:", tf.__version__)
-print("GPU available:", tf.config.list_physical_devices('GPU'))
+df = pd.read_csv("dataset/iot23_combined.csv")
+df = df.drop(columns=["Unnamed: 0", "id.orig_h"])
 
+def map_label(label):
+    if "Benign" in label:
+        return "Benign"
+    elif "PortScan" in label:
+        return "PortScan"
+    elif "DDoS" in label:
+        return "DDoS"
+    elif "C&C" in label or "Torii" in label or "Mirai" in label:
+        return "Botnet"
+    else:
+        return "OtherAttack"
 
-DATA_PATH = ""  
-LABEL_COL = "label" 
-POSITIVE_LABELS = {"Malicious", "malicious", "Attack", "Botnet", "1", 1}
+df["label"] = df["label"].apply(map_label)
 
-assert DATA_PATH and os.path.exists(DATA_PATH), "Upload and set DATA_PATH to your dataset file."
+MAX_SAMPLES = 300_000
+df = df.groupby("label", group_keys=False).apply(
+    lambda x: x.sample(
+        min(len(x), MAX_SAMPLES // df["label"].nunique()),
+        random_state=SEED
+    )
+).reset_index(drop=True)
 
-df = pd.read_csv(DATA_PATH) if DATA_PATH.endswith('.csv') else pd.read_parquet(DATA_PATH)
-print("Loaded dataset:", df.shape)
-
-
-num_cols = [c for c in df.columns if c != LABEL_COL and pd.api.types.is_numeric_dtype(df[c])]
-assert LABEL_COL in df.columns, "Correct the LABEL_COL to match your dataset."
-
-
-y_raw = df[LABEL_COL].values
-if y_raw.dtype.kind in {'U','S','O'}:
-    y = np.array([1 if v in POSITIVE_LABELS else 0 for v in y_raw], dtype=np.int32)
-else:
-    y = (y_raw.astype(int) != 0).astype(np.int32)
-
-X = df[num_cols].astype(np.float32).values
-print("Features:", X.shape, "Label distribution → botnet:", y.sum(), "/", len(y))
-
-
-X_train, X_temp, y_train, y_temp = train_test_split(X, y, test_size=0.30,
-                                                    random_state=SEED, stratify=y)
-X_val, X_test, y_val, y_test = train_test_split(X_temp, y_temp, test_size=0.50,
-                                                random_state=SEED, stratify=y_temp)
+X = df.drop(columns=["label"])
+y = df["label"]
 
 scaler = StandardScaler()
-X_train = scaler.fit_transform(X_train)
-X_val   = scaler.transform(X_val)
-X_test  = scaler.transform(X_test)
+X = scaler.fit_transform(X).astype(np.float32)
+
+le = LabelEncoder()
+y = le.fit_transform(y)
+
+NUM_CLASSES = len(le.classes_)
+
+SEQ_LEN = 20   
+
+def create_sequences(X, y, seq_len):
+    Xs, ys = [], []
+    for i in range(len(X) - seq_len):
+        Xs.append(X[i:i+seq_len])
+        ys.append(y[i+seq_len])
+    return np.array(Xs), np.array(ys)
+
+X_seq, y_seq = create_sequences(X, y, SEQ_LEN)
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X_seq, y_seq,
+    test_size=0.2,
+    stratify=y_seq,
+    random_state=SEED
+)
+
+def focal_loss(alpha=0.25, gamma=2.0):
+    def loss(y_true, y_pred):
+        y_true = tf.one_hot(tf.cast(y_true, tf.int32), depth=NUM_CLASSES)
+        y_pred = tf.clip_by_value(y_pred, 1e-7, 1 - 1e-7)
+        ce = -y_true * tf.math.log(y_pred)
+        weight = alpha * tf.pow(1 - y_pred, gamma)
+        return tf.reduce_sum(weight * ce, axis=1)
+    return loss
+
+input_layer = tf.keras.Input(shape=(SEQ_LEN, X_train.shape[2]))
+
+cnn = tf.keras.layers.Conv1D(64, 3, activation="relu")(input_layer)
+cnn = tf.keras.layers.MaxPooling1D()(cnn)
+cnn = tf.keras.layers.Flatten()(cnn)
+
+attn = tf.keras.layers.MultiHeadAttention(
+    num_heads=4, key_dim=32
+)(input_layer, input_layer)
+attn = tf.keras.layers.LayerNormalization()(attn)
+attn = tf.keras.layers.GlobalAveragePooling1D()(attn)
 
 
-def to_seq(a): return np.expand_dims(a, -1)
-X_train_seq, X_val_seq, X_test_seq = to_seq(X_train), to_seq(X_val), to_seq(X_test)
-seq_len = X_train.shape[1]
+fusion = tf.keras.layers.Concatenate()([cnn, attn])
+fusion = tf.keras.layers.Dense(128, activation="relu")(fusion)
+fusion = tf.keras.layers.Dropout(0.25)(fusion)  
 
-class_weights = {
-    0: len(y_train)/(2*(y_train==0).sum()),
-    1: len(y_train)/(2*(y_train==1).sum())
-}
-print("Class weights:", class_weights)
+output = tf.keras.layers.Dense(NUM_CLASSES, activation="softmax")(fusion)
 
+model = tf.keras.Model(inputs=input_layer, outputs=output)
 
-class PositionalEncoding(layers.Layer):
-    def __init__(self, d_model): super().__init__(); self.d_model = d_model
-    def call(self, x):
-        seq = tf.shape(x)[1]; pos = tf.cast(tf.range(seq)[:, None], tf.float32)
-        i = tf.cast(tf.range(self.d_model)[None, :], tf.float32)
-        rates = 1 / tf.pow(10000.0, (2*(i//2)) / tf.cast(self.d_model, tf.float32))
-        angle = pos * rates
-        s, c = tf.sin(angle[:, 0::2]), tf.cos(angle[:, 1::2])
-        pe = tf.reshape(tf.stack([s, c], axis=-1), (seq, -1))[:, :self.d_model]
-        return x + pe[None, :, :]
+model.compile(
+    optimizer="adam",
+    loss=focal_loss(alpha=0.25, gamma=2.0),
+    metrics=["accuracy"]
+)
 
-def transformer_encoder(x, heads=4, key_dim=32, ff_dim=128, dropout=0.1):
-    attn = layers.MultiHeadAttention(num_heads=heads, key_dim=key_dim)(x, x)
-    x = layers.Add()([x, attn]); x = layers.LayerNormalization(epsilon=1e-6)(x)
-    ffn = keras.Sequential([layers.Dense(ff_dim, activation='gelu'),
-                             layers.Dense(x.shape[-1])])
-    x = layers.Add()([x, ffn(x)]); x = layers.LayerNormalization(epsilon=1e-6)(x)
-    return layers.Dropout(dropout)(x)
-
-
-def build_hybrid(seq_len):
-    inp = layers.Input((seq_len,1))
-    # CNN path
-    c = layers.Conv1D(64,5,padding="same")(inp); c = layers.BatchNormalization()(c)
-    c = layers.Activation("gelu")(c); c = layers.MaxPool1D(2)(c)
-    c = layers.Conv1D(128,3,padding="same")(c); c = layers.BatchNormalization()(c)
-    c = layers.Activation("gelu")(c); c = layers.GlobalAveragePooling1D()(c)
-
-    # Transformer path
-    t = layers.Conv1D(64,1,padding="same")(inp); t = layers.Activation("gelu")(t)
-    t = PositionalEncoding(64)(t)
-    t = transformer_encoder(t); t = transformer_encoder(t)
-    t = layers.GlobalAveragePooling1D()(t)
-
-    x = layers.Concatenate()([c, t])
-    x = layers.Dropout(0.15)(x)
-    x = layers.Dense(128, activation="gelu")(x)
-    x = layers.Dropout(0.15)(x)
-    out = layers.Dense(1, activation="sigmoid")(x)
-
-    m = keras.Model(inp, out, name="HybridModel")
-    m.compile(optimizer=keras.optimizers.Adam(3e-4),
-              loss="binary_crossentropy",
-              metrics=["accuracy", keras.metrics.AUC(name="roc_auc")])
-    return m
-
-model = build_hybrid(seq_len)
 model.summary()
 
+history = model.fit(
+    X_train, y_train,
+    validation_split=0.1,
+    epochs=20,
+    batch_size=256,
+    callbacks=[
+        tf.keras.callbacks.EarlyStopping(
+            patience=3, restore_best_weights=True
+        )
+    ],
+    verbose=1
+)
 
-callbacks = [
-    keras.callbacks.EarlyStopping(monitor="val_accuracy", patience=10, restore_best_weights=True),
-    keras.callbacks.ReduceLROnPlateau(monitor="val_accuracy", factor=0.5, patience=5, min_lr=1e-6)
-]
-history = model.fit(X_train_seq, y_train,
-                    validation_data=(X_val_seq, y_val),
-                    epochs=60, batch_size=512,
-                    class_weight=class_weights,
-                    callbacks=callbacks, verbose=1)
+y_pred_prob = model.predict(X_test, verbose=0)
+y_pred = np.argmax(y_pred_prob, axis=1)
 
+accuracy = accuracy_score(y_test, y_pred)
+sensitivity = recall_score(y_test, y_pred, average="macro", zero_division=0)
+ppv = precision_score(y_test, y_pred, average="macro", zero_division=0)
 
-def eval_model(name, mod, Xs, ys):
-    prob = mod.predict(Xs, verbose=0).ravel()
-    pred = (prob >= 0.5).astype(int)
-    print(f"\n{name} → Acc: {accuracy_score(ys,pred)*100:.2f}%, ROC-AUC: {roc_auc_score(ys,prob):.4f}, PR-AUC: {average_precision_score(ys,prob):.4f}")
-    print(classification_report(ys, pred, digits=4))
-    return accuracy_score(ys,pred)
+y_test_oh = tf.keras.utils.to_categorical(y_test)
+auc = roc_auc_score(y_test_oh, y_pred_prob, multi_class="ovr")
 
-hybrid_acc = eval_model("Hybrid CNN+Transformer", model, X_test_seq, y_test)
-
-
-def measure_latency(mod, Xs, repeats=3):
-    _ = mod.predict(Xs[:512], verbose=0)
-    t0 = time.time()
-    for _ in range(repeats): _ = mod.predict(Xs, batch_size=2048, verbose=0)
-    total = (time.time() - t0) / repeats
-    print(f"Avg batch predict time: {total:.4f}s → per-sample: {total/len(Xs)*1000:.3f} ms")
-
-measure_latency(model, X_test_seq)
-scores = []
-
-
-knn = KNeighborsClassifier(n_neighbors=5, weights="distance", n_jobs=-1)
-knn.fit(X_train, y_train)
-knn_prob = knn.predict_proba(X_test)[:,1]
-knn_pred = (knn_prob >= 0.5).astype(int)
-knn_acc = accuracy_score(y_test, knn_pred)
-knn_roc = roc_auc_score(y_test, knn_prob)
-knn_pr  = average_precision_score(y_test, knn_prob)
-scores.append(("KNN (k=5)", knn_acc, knn_roc, knn_pr))
-
-
-def build_cnn_only(seq_len):
-    inp = layers.Input(shape=(seq_len,1))
-    x = layers.Conv1D(64,5,padding="same")(inp)
-    x = layers.BatchNormalization()(x)
-    x = layers.Activation("gelu")(x)
-    x = layers.MaxPool1D(2)(x)
-    x = layers.Conv1D(128,3,padding="same")(x)
-    x = layers.BatchNormalization()(x)
-    x = layers.Activation("gelu")(x)
-    x = layers.GlobalAveragePooling1D()(x)
-    x = layers.Dense(128, activation="gelu")(x)
-    x = layers.Dropout(0.2)(x)
-    out = layers.Dense(1, activation="sigmoid")(x)
-    m = keras.Model(inp, out)
-    m.compile(optimizer=keras.optimizers.Adam(3e-4),
-              loss="binary_crossentropy",
-              metrics=[keras.metrics.BinaryAccuracy(name="acc")])
-    return m
-
-cnn = build_cnn_only(n_features)
-cnn.fit(X_train_seq, y_train, validation_data=(X_val_seq, y_val),
-        epochs=40, batch_size=512, verbose=0, callbacks=[
-            keras.callbacks.EarlyStopping(patience=6, restore_best_weights=True)
-        ])
-cnn_prob = cnn.predict(X_test_seq, verbose=0).ravel()
-cnn_pred = (cnn_prob>=0.5).astype(int)
-cnn_acc = accuracy_score(y_test, cnn_pred)
-cnn_roc = roc_auc_score(y_test, cnn_prob)
-cnn_pr  = average_precision_score(y_test, cnn_prob)
-scores.append(("CNN (baseline)", cnn_acc, cnn_roc, cnn_pr))
-
-
-def build_autoencoder(seq_len, latent=64):
-    inp = layers.Input(shape=(seq_len,))
-    x = layers.Dense(256, activation="gelu")(inp)
-    x = layers.Dense(128, activation="gelu")(x)
-    z = layers.Dense(latent, activation="linear")(x)
-    x = layers.Dense(128, activation="gelu")(z)
-    x = layers.Dense(256, activation="gelu")(x)
-    out = layers.Dense(seq_len, activation="linear")(x)
-    ae = keras.Model(inp, out)
-    ae.compile(optimizer=keras.optimizers.Adam(3e-4), loss="mse")
-    return ae
-
-ae = build_autoencoder(n_features)
-
-X_train_benign = X_train[y_train==0]
-ae.fit(X_train_benign, X_train_benign, epochs=40, batch_size=512,
-       validation_split=0.1, verbose=0,
-       callbacks=[keras.callbacks.EarlyStopping(patience=6, restore_best_weights=True)])
-recon = ae.predict(X_test, verbose=0)
-err = np.mean((X_test - recon)**2, axis=1)
-thr = np.percentile(err[y_test==0], 95) 
-ae_pred = (err >= thr).astype(int)
-ae_acc = accuracy_score(y_test, ae_pred)
-
-err_scaled = (err - err.min())/(err.ptp()+1e-8)
-ae_roc = roc_auc_score(y_test, err_scaled)
-ae_pr  = average_precision_score(y_test, err_scaled)
-scores.append(("Autoencoder", ae_acc, ae_roc, ae_pr))
-
-
-def build_dnn_embed(seq_len):
-    inp = layers.Input(shape=(seq_len,))
-    x = layers.Dense(256, activation="gelu")(inp)
-    x = layers.Dense(128, activation="gelu")(x)
-    emb = layers.Dense(64, activation="linear", name="embedding")(x)
-    out = layers.Dense(1, activation="sigmoid")(emb)
-    m = keras.Model(inp, out)
-    m.compile(optimizer=keras.optimizers.Adam(3e-4), loss="binary_crossentropy", metrics=["acc"])
-    return m
-
-dnn = build_dnn_embed(n_features)
-dnn.fit(X_train, y_train, validation_data=(X_val, y_val),
-        epochs=30, batch_size=512, verbose=0,
-        callbacks=[keras.callbacks.EarlyStopping(patience=5, restore_best_weights=True)])
-
-embed_model = keras.Model(dnn.input, dnn.get_layer("embedding").output)
-Z_train = embed_model.predict(X_train, verbose=0)
-Z_test  = embed_model.predict(X_test,  verbose=0)
-
-dt = DecisionTreeClassifier(max_depth=10, random_state=SEED)
-dt.fit(Z_train, y_train)
-dt_pred = dt.predict(Z_test)
-
-try:
-    dt_prob = dt.predict_proba(Z_test)[:,1]
-except:
-    dt_prob = dt_pred.astype(float)
-dt_acc = accuracy_score(y_test, dt_pred)
-dt_roc = roc_auc_score(y_test, dt_prob)
-dt_pr  = average_precision_score(y_test, dt_prob)
-scores.append(("DNN-DT", dt_acc, dt_roc, dt_pr))
-
-
-scores.append(("Hybrid CNN+Transformer (proposed)", hybrid_metrics["acc"], hybrid_metrics["roc"], hybrid_metrics["pr"]))
-
-
-summary_df = pd.DataFrame(scores, columns=["Model","Accuracy","ROC_AUC","PR_AUC"])
-summary_df = summary_df.sort_values(by="Accuracy", ascending=False).reset_index(drop=True)
-print("\n=== Summary ===")
-print(summary_df.to_string(index=False))
-
-
-plt.figure(figsize=(5,4))
-cm = hybrid_metrics["cm"]
-sns.heatmap(cm, annot=True, fmt="d", cmap="Blues")
-plt.title("Confusion Matrix — Hybrid CNN+Transformer")
-plt.xlabel("Predicted"); plt.ylabel("True")
-plt.tight_layout()
+cm = confusion_matrix(y_test, y_pred)
+plt.figure(figsize=(7,6))
+sns.heatmap(
+    cm, annot=True, fmt="d", cmap="Blues",
+    xticklabels=le.classes_,
+    yticklabels=le.classes_
+)
+plt.xlabel("Predicted")
+plt.ylabel("Actual")
+plt.title("Confusion Matrix")
 plt.show()
 
+start = time.time()
+_ = model.predict(X_test[:2000], verbose=0)
+end = time.time()
+time_to_capture = (end - start) / 2000
 
-def plot_history(h):
-    plt.figure()
-    plt.plot(h.history["acc"], label="train_acc")
-    plt.plot(h.history["val_acc"], label="val_acc")
-    plt.title("Accuracy")
-    plt.legend(); plt.xlabel("Epoch"); plt.ylabel("Acc")
-    plt.show()
+print("\n================ FINAL RESULTS ================")
+print(f"Accuracy                    : {accuracy:.4f}")
+print(f"Sensitivity (Recall)        : {sensitivity:.4f}")
+print(f"Positive Predictive Value   : {ppv:.4f}")
+print(f"Multi-class AUC (OvR)       : {auc:.4f}")
+print(f"Time to Capture (sec/sample): {time_to_capture:.6f}")
+print("==========================================================")
 
-    plt.figure()
-    plt.plot(h.history["loss"], label="train_loss")
-    plt.plot(h.history["val_loss"], label="val_loss")
-    plt.title("Loss")
-    plt.legend(); plt.xlabel("Epoch"); plt.ylabel("Loss")
-    plt.show()
+print("\nClassification Report:")
+print(classification_report(
+    y_test, y_pred,
+    target_names=le.classes_,
+    zero_division=0
+))
 
-plot_history(history)
 
 
